@@ -15,7 +15,10 @@ Lo stato include anche "batteria" (vedi batteria.py), gestita in un thread a par
 giorni: 0 = lunedì ... 6 = domenica.
 
 Se Home Assistant è configurato, invia l'evento `comodino_sveglia` con
-azione = "pre" (N minuti prima), "suona", "rimanda", "spenta".
+azione = "pre" (N minuti prima), "suona", "rimanda", "spenta", "errore_audio".
+
+Se il demone (o il tablet) si riavvia, le sveglie scattate negli ultimi 10 minuti suonano
+comunque, e una sveglia che stava suonando riprende.
 """
 import json
 import logging
@@ -32,13 +35,15 @@ from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 
-from . import config
+from . import config, rete
 from .batteria import BatteryManager
 from .homeassistant import HomeAssistant
 
 log = logging.getLogger("alarmd")
 
 DEFAULT_STATE = {"sveglie": [], "snooze_fino": None}
+RECUPERO_MIN = 10          # dopo un riavvio: sveglie perse da non più di N minuti
+TROPPO_VECCHIA_MIN = 30    # non suonare per sveglie molto vecchie (orologio spostato)
 
 
 # ---------------------------------------------------------------- suono
@@ -57,11 +62,13 @@ def make_chime(path):
                        + 0.25 * math.sin(2 * math.pi * freq * 2 * t))
             frames += struct.pack("<h", int(v * 30000))
     frames += b"\x00\x00" * int(rate * 1.0)
-    with wave.open(str(path), "wb") as w:
+    tmp = f"{path}.tmp"               # scrittura atomica: mai un file a metà
+    with wave.open(tmp, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(rate)
         w.writeframes(bytes(frames))
+    os.replace(tmp, path)
 
 
 class Volume:
@@ -99,8 +106,11 @@ class Volume:
 class Ringer:
     """Riproduce il suono in loop con volume crescente."""
 
-    def __init__(self, sound, cfg):
+    def __init__(self, sound, cfg, riserva=None, on_errore=None):
         self.sound = sound
+        self.riserva = riserva            # suono generato, se quello scelto non si riproduce
+        self.on_errore = on_errore or (lambda: None)
+        self.audio_ok = True
         self.cfg = cfg
         self._stop = threading.Event()
         self._thread = None
@@ -127,33 +137,79 @@ class Ringer:
             self._thread.join(timeout=3)
         self._thread = None
 
-    def _player(self):
-        for cmd in (["pw-play"], ["paplay"], ["aplay", "-q"]):
-            if shutil.which(cmd[0]):
-                return cmd
-        return None
+    def _players(self):
+        return [c for c in (["pw-play"], ["paplay"], ["aplay", "-q"]) if shutil.which(c[0])]
+
+    @staticmethod
+    def _durata(sound):
+        """Secondi del file .wav (per accorgersi di un player bloccato); 10 minuti se ignota."""
+        try:
+            with wave.open(str(sound)) as w:
+                return w.getnframes() / w.getframerate()
+        except Exception:
+            return 600
+
+    def _suona_una_volta(self, player, sound):
+        """True se il player ha riprodotto il file fino in fondo."""
+        try:
+            self._proc = subprocess.Popen(player + [str(sound)], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+            return self._proc.wait(timeout=self._durata(sound) + 15) == 0
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait()
+            return False
+        except OSError:
+            return False
+
+    def _riavvia_audio(self):
+        try:
+            subprocess.run(["systemctl", "--user", "restart", "pipewire", "wireplumber"],
+                           capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     def _loop(self):
         c = self.cfg
         v0, v1, ramp = c["volume_iniziale"], c["volume_finale"], max(1, c["rampa_sec"])
         self.volume.save()
         t0 = time.monotonic()
-        player = self._player()
+        self.audio_ok, falliti = True, 0
+        players = self._players()
+        suoni = [self.sound] + ([self.riserva] if self.riserva and self.riserva != self.sound else [])
         try:
             while not self._stop.is_set():
                 frac = min(1.0, (time.monotonic() - t0) / ramp)
                 self.volume.set(v0 + (v1 - v0) * frac)
-                if player:
-                    self._proc = subprocess.Popen(player + [str(self.sound)],
-                                                  stdout=subprocess.DEVNULL,
-                                                  stderr=subprocess.DEVNULL)
-                    self._proc.wait()
-                elif os.name == "nt":   # sviluppo su Windows
+                if os.name == "nt":     # sviluppo su Windows
                     import winsound
                     winsound.PlaySound(str(self.sound), winsound.SND_FILENAME)
-                else:
-                    log.error("nessun player audio trovato (pw-play/paplay/aplay)")
-                    self._stop.wait(2)
+                    continue
+                fatto = False
+                for suono in suoni:
+                    for p in players:
+                        if self._stop.is_set():
+                            return
+                        if self._suona_una_volta(p, suono):
+                            fatto = True
+                            players = [p] + [x for x in players if x != p]    # la prossima volta parti da qui
+                            break
+                    if fatto:
+                        suoni = [suono] + [x for x in suoni if x != suono]
+                        break
+                if self._stop.is_set():
+                    return
+                if fatto:
+                    self.audio_ok, falliti = True, 0
+                    continue
+                falliti += 1
+                if falliti == 1:
+                    self.audio_ok = False
+                    log.error("audio non disponibile: nessun player riesce a suonare")
+                    self.on_errore()
+                elif falliti == 3:
+                    self._riavvia_audio()
+                self._stop.wait(2)
         finally:
             self.volume.restore()
 
@@ -209,19 +265,23 @@ class Alarm:
         self.lock = threading.RLock()
         self.path = config.state_dir() / "sveglia.json"
         self.state = {"sveglie": [], "snooze_fino": None}
+        self.rete = None                # sorveglianza del Wi-Fi (rete.py)
         try:
             self.state.update(json.loads(self.path.read_text()))
         except (FileNotFoundError, ValueError):
             pass
         self._migra()
-        self.telefono = None            # sveglia impostata da Home Assistant (dal telefono)
+        # Sveglia dal telefono (via Home Assistant): si salva sul tablet, così dopo un
+        # riavvio senza rete vale l'ultima ricevuta.
+        self.telefono = self.state.get("telefono") if self.ha_cfg.get("sveglia_ora") else None
         self.suonando = None            # sveglia che sta suonando (dict) o None
+        chime = config.state_dir() / "chime.wav"
+        if not chime.exists():
+            make_chime(chime)
         sound = cfg["suono"]
         if not sound or not Path(sound).is_file():
-            sound = config.state_dir() / "chime.wav"
-            if not sound.exists():
-                make_chime(sound)
-        self.ringer = Ringer(sound, cfg)
+            sound = chime
+        self.ringer = Ringer(sound, cfg, riserva=chime, on_errore=lambda: self.notify("errore_audio"))
         self.ring_started = None
 
     def _migra(self):
@@ -238,6 +298,42 @@ class Alarm:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state))
         os.replace(tmp, self.path)
+
+    def _gestite(self, quando=None):
+        """Le sveglie fino a questo istante sono a posto: dopo un riavvio non si recuperano."""
+        self.state["gestite_fino"] = (quando or datetime.now()).isoformat(timespec="seconds")
+
+    def da_dove(self, now):
+        """Da che istante ricontrollare le sveglie all'avvio del demone."""
+        da = now - timedelta(minutes=RECUPERO_MIN)
+        try:
+            g = datetime.fromisoformat(self.state["gestite_fino"])
+            return max(da, g) if g <= now else now
+        except (KeyError, TypeError, ValueError):
+            return now                  # primo avvio di questa versione: nessun recupero
+
+    def riprendi(self, now):
+        """Se il tablet si è riavviato mentre la sveglia suonava, riprende."""
+        s = self.state.get("suonando")
+        if not s:
+            return
+        try:
+            eta = now - datetime.fromisoformat(s["inizio"])
+        except (KeyError, TypeError, ValueError):
+            eta = timedelta(days=1)
+        if timedelta(0) <= eta < timedelta(minutes=self.cfg["durata_max_min"]):
+            self.ring(s)
+        else:
+            with self.lock:
+                self.state.pop("suonando", None)
+                self.save()
+
+    def sveglia_vicina(self, minuti):
+        """True se sta suonando o suonerà entro N minuti."""
+        with self.lock:
+            now = datetime.now()
+            n = self.next_after(now)
+            return self.ringer.active or (n is not None and n - now <= timedelta(minutes=minuti))
 
     # ---------------------------------------------- calcolo prossime sveglie
     def tutte(self):
@@ -303,7 +399,7 @@ class Alarm:
             self.ha = HomeAssistant(self.ha_cfg.get("url"), self.ha_cfg.get("token"))
             self.anticipo = int(self.ha_cfg.get("anticipo_min") or 0)
             if not (self.ha_cfg.get("sveglia_ora") and self.ha.configurato):
-                self.telefono = None
+                self.imposta_telefono(None)
         if self.batt:
             self.batt.configure(full)
 
@@ -329,6 +425,8 @@ class Alarm:
                 "snooze_fino": self.state.get("snooze_fino"),
                 "batteria": self.batt.stato if self.batt else {"presente": False},
                 "suona": self.ringer.active,
+                "audio_ok": getattr(self.ringer, "audio_ok", True),
+                "rete": self.rete.stato if self.rete else {"gestita": False},
                 "suona_nome": (self.suonando or {}).get("nome", "") if self.ringer.active else "",
                 "prossima": nxt.isoformat(timespec="minutes") if nxt else None,
                 "prossima_nome": nome,
@@ -348,7 +446,7 @@ class Alarm:
                 self.state["sveglie"].append(sv)
             else:
                 self.state["sveglie"][ids.index(sv["id"])] = sv
-            self.state["snooze_fino"] = None
+            self._gestite()             # il "Rimanda" in corso resta: si annulla solo a mano
             self.save()
             return sv["id"]
 
@@ -372,6 +470,7 @@ class Alarm:
                     x["attiva"] = bool(attiva)
                     if attiva and x.get("data") and occorrenza(x, datetime.now()) is None:
                         x["data"] = prossima_data(x["ora"], x["minuto"])   # una tantum già passata
+                    self._gestite()
                     self.save()
                     return
             raise ValueError("sveglia non trovata")
@@ -383,11 +482,17 @@ class Alarm:
         with self.lock:
             until = datetime.now() + timedelta(minutes=minuti)
             self.state["snooze_fino"] = until.isoformat(timespec="seconds")
+            self._gestite()
             self.save()
 
     def imposta_telefono(self, sv):
         with self.lock:
+            if sv == self.telefono:
+                return
             self.telefono = sv
+            self.state["telefono"] = sv
+            self._gestite()
+            self.save()
 
     # ---------------------------------------------- suono
     def ring(self, sv=None):
@@ -395,6 +500,11 @@ class Alarm:
             log.info("sveglia! %s", (sv or {}).get("nome", ""))
             self.suonando = sv or {"nome": "Prova", "ora": datetime.now().hour, "minuto": datetime.now().minute}
             self.ring_started = time.monotonic()
+            if sv:                      # non per "Prova"
+                self.state["suonando"] = {k: sv.get(k) for k in ("nome", "ora", "minuto")}
+                self.state["suonando"]["inizio"] = sv.get("inizio") or datetime.now().isoformat(timespec="seconds")
+                self._gestite()
+                self.save()
             self.ringer.start()
             self.notify("suona", self.suonando)
 
@@ -406,6 +516,8 @@ class Alarm:
                 self.notify("rimanda")
             until = datetime.now() + timedelta(minutes=self.cfg["snooze_min"])
             self.state["snooze_fino"] = until.isoformat(timespec="seconds")
+            self.state.pop("suonando", None)
+            self._gestite()
             self.save()
 
     def stop(self):
@@ -416,6 +528,8 @@ class Alarm:
                 self.notify("spenta")
             self.suonando = None
             self.state["snooze_fino"] = None
+            self.state.pop("suonando", None)
+            self._gestite()
             self.save()
 
     def tick(self, last, now):
@@ -423,27 +537,34 @@ class Alarm:
         with self.lock:
             if self.pre_due(last, now):
                 self.notify("pre")
+            # dopo un salto in avanti dell'orologio contano solo le sveglie recenti
+            da = max(last, now - timedelta(minutes=TROPPO_VECCHIA_MIN))
             sn = self.snooze_until()
-            at, sv = self.prossima(last)
-            if sn and last < sn <= now and not self.ringer.active:
+            scattate = sorted(((at, sv) for sv in self.tutte()
+                               for at in [occorrenza(sv, da)] if at and at <= now), key=lambda x: x[0])
+            for _, sv in scattate:
+                if sv.get("data") and sv is not self.telefono:
+                    sv["attiva"] = False         # "una volta sola": si spegne, anche se ne suona già un'altra
+            if scattate:
+                self._gestite(now)
+                self.save()
+            if sn and da < sn <= now and not self.ringer.active:
                 self.state["snooze_fino"] = None
                 self.save()
-                self.ring(dict(self.suonando or {}, nome=(self.suonando or {}).get("nome") or "Pisolino")
+                self.ring(dict(self.suonando or {}, nome=(self.suonando or {}).get("nome") or "Pisolino", inizio=None)
                           if self.suonando else {"nome": "Pisolino", "ora": sn.hour, "minuto": sn.minute})
-            elif at and at <= now and not self.ringer.active:
-                if now - at < timedelta(minutes=30):   # non suonare per sveglie molto vecchie
-                    self.state["snooze_fino"] = None
-                    if sv.get("data") and sv is not self.telefono:
-                        sv["attiva"] = False             # "una volta sola": si spegne dopo aver suonato
-                    self.save()
-                    self.ring(sv)
+            elif scattate and not self.ringer.active:
+                self.state["snooze_fino"] = None
+                nomi = list(dict.fromkeys(sv.get("nome", "") for _, sv in scattate))
+                self.ring(dict(scattate[0][1], nome=" + ".join(n for n in nomi if n)))
             if (self.ringer.active and self.ring_started and
                     time.monotonic() - self.ring_started > self.cfg["durata_max_min"] * 60):
                 log.info("spegnimento automatico")
                 self.stop()
 
     def run(self):
-        last = datetime.now()
+        self.riprendi(datetime.now())
+        last = self.da_dove(datetime.now())
         while True:
             time.sleep(1)
             now = datetime.now()
@@ -499,8 +620,12 @@ class Telefono:
         if h.get("sveglia_ora"):
             ids = [h["sveglia_ora"]] + ([h["sveglia_attiva"]] if h.get("sveglia_attiva") else [])
             stati = {s["id"]: s["stato"] for s in ha.stati(ids)}
-            a.imposta_telefono(parse_ha_sveglia(stati.get(h["sveglia_ora"]),
-                                                stati.get(h.get("sveglia_attiva")) if h.get("sveglia_attiva") else None))
+            # Letture incerte (HA spento, lento o in avvio): si tiene l'ultima sveglia ricevuta.
+            # Meglio una sveglia in più che una in meno.
+            if all(stati.get(i) not in (None, "?", "unavailable") for i in ids):
+                attiva = stati[h["sveglia_attiva"]] if h.get("sveglia_attiva") else None
+                if attiva != "unknown":
+                    a.imposta_telefono(parse_ha_sveglia(stati[h["sveglia_ora"]], attiva))
         if h.get("pubblica_prossima", True):
             st = a.status()
             valore = st["prossima"]
@@ -567,6 +692,7 @@ def main():
     batt = BatteryManager(full)
     threading.Thread(target=batt.run, daemon=True, name="batteria").start()
     alarm = Alarm(cfg, full["homeassistant"], batt)
+    alarm.rete = rete.avvia(alarm)
     threading.Thread(target=Telefono(alarm).run, daemon=True, name="telefono").start()
     srv = make_server(alarm, cfg["porta"])
     threading.Thread(target=srv.serve_forever, daemon=True).start()

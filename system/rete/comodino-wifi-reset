@@ -1,0 +1,36 @@
+#!/bin/sh
+# Ricarica il driver Wi-Fi e riavvia NetworkManager. Di root: lo avvia il Comodino quando la
+# rete non torna (comodino-wifi-reset.service). Prima salva i log, che senza rete e dopo un
+# riavvio andrebbero persi: /var/log/comodino-wifi.log
+LOG=/var/log/comodino-wifi.log
+STATO=/var/lib/comodino-wifi-modulo
+
+[ -f "$LOG" ] && [ "$(stat -c %s "$LOG")" -gt 1000000 ] && mv -f "$LOG" "$LOG.1"
+{
+    echo "===== $(date '+%F %T') ricarica del driver"
+    journalctl -k -b -n 60 --no-pager 2>/dev/null
+    journalctl -b -u NetworkManager -n 60 --no-pager 2>/dev/null
+} >> "$LOG" 2>&1
+
+modulo=""
+for d in /sys/class/net/*; do
+    if [ -d "$d/wireless" ] || [ -d "$d/phy80211" ]; then
+        m=$(readlink -f "$d/device/driver/module" 2>/dev/null) && modulo=$(basename "$m") && break
+    fi
+done
+if [ -n "$modulo" ]; then
+    echo "$modulo" > "$STATO"
+elif [ -f "$STATO" ]; then
+    modulo=$(cat "$STATO")          # scheda sparita: si usa l'ultimo driver conosciuto
+elif [ -d /sys/module/r8723bs ]; then
+    modulo=r8723bs
+fi
+
+if [ -n "$modulo" ]; then
+    echo "driver: $modulo" >> "$LOG"
+    timeout 30 modprobe -r "$modulo" >> "$LOG" 2>&1 || echo "rimozione non riuscita" >> "$LOG"
+    sleep 2
+    timeout 30 modprobe "$modulo" >> "$LOG" 2>&1 || echo "caricamento non riuscito" >> "$LOG"
+    sleep 3
+fi
+exec systemctl restart NetworkManager

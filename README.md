@@ -98,6 +98,17 @@ Se il sensore non trasmette da più di un'ora si torna alla previsione. La pila 
 si trova da sola per RFLink (`sensor.xxx_temp` → `sensor.xxx_bat`), oppure si indica a mano;
 quando è scarica compare «cambia la pila del termometro».
 
+### Wi-Fi che si scollega
+Il demone della sveglia controlla la rete ogni 30 secondi. Se cade: dopo 30 s si ricollega
+(superando il blocco di NetworkManager), dopo 3 minuti riaccende la radio, dopo 5 ricarica il
+driver. Facoltativo (⚙️ → 📶 Wi-Fi): riavvio del tablet se non torna in 25 minuti, al massimo
+ogni 6 ore e mai nell'ora prima di una sveglia. Interventi in `~/.local/state/comodino/rete.log`,
+log del driver in `/var/log/comodino-wifi.log`.
+
+La ricarica del driver, il risparmio energetico spento e gli aggiornamenti di sicurezza
+automatici richiedono root. La ISO li ha già; su un tablet installato prima della 0.10.2, una volta:
+`sh /home/comodino/.local/share/comodino/attuale/system/installa-rete.sh && reboot`
+
 ### Schermo spento di notte
 In ⚙️ → 🖥️ Schermo → «Di notte lo schermo: Spento» il display si spegne nella fascia notturna.
 Con **labwc** (compositor predefinito dalla 0.10.1) il display viene spento davvero tramite

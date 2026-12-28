@@ -1,0 +1,7 @@
+[Unit]
+Description=Comodino - ricarica il driver Wi-Fi bloccato
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/comodino-wifi-reset
+TimeoutStartSec=100

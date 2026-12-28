@@ -85,6 +85,9 @@ DEFAULT = {
         "fingerprint": "",              # SHA-256 del certificato (fissato al primo collegamento)
         "ignora": [],                   # ID di VM/container spenti apposta (non danno allarme)
     },
+    "rete": {
+        "riavvio_auto": False,          # ultima risorsa: riavvia se il Wi-Fi non torna in 25 minuti
+    },
     "web": {"porta": 8080, "durata_min": 15},
 }
 

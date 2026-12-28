@@ -68,11 +68,14 @@ ApplicationWindow {
         return icona + "  " + quando + Qt.formatTime(p, "HH:mm") + (s.prossima_nome ? "   ·   " + s.prossima_nome : "")
     }
 
-    // Avvisi importanti: terremoti forti, allerte meteo (visibili anche di notte), muffa (solo di giorno)
+    // Avvisi importanti: terremoti forti, Wi-Fi scollegato, allerte meteo (visibili anche di notte), muffa (solo di giorno)
     readonly property var avvisi: {
         var out = []
         var tq = backend.terremoti.avviso
         if (tq && tq.forte) out.push({ testo: tq.testo, colore: tq.colore })
+        var rt = backend.rete
+        if (!win.notte && rt.gestita && rt.connesso === false)
+            out.push({ testo: "📡 Senza rete dalle " + rt.da + (rt.azione ? " · " + rt.azione + "…" : ""), colore: "#f0883e" })
         var a = backend.allerte
         for (var i = 0; i < a.length; i++)
             out.push({ testo: "⚠️ " + a[i].testo + (a[i].alle ? " (fino a " + a[i].alle + ")" : ""), colore: a[i].colore })

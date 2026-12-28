@@ -42,6 +42,9 @@ systemctl enable ssh.service
 [ -f /etc/NetworkManager/system-connections/casa.nmconnection ] && \
     chmod 600 /etc/NetworkManager/system-connections/casa.nmconnection
 
+# Wi-Fi più stabile, ricarica del driver, aggiornamenti di sicurezza
+sh /opt/comodino/system/installa-rete.sh --iso
+
 # Cherry Trail: il driver PWM della retroilluminazione deve essere già caricato
 # quando parte la grafica (i915), altrimenti la luminosità non è regolabile.
 for m in pwm_lpss pwm_lpss_platform pwm_crc; do

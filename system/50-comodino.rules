@@ -1,10 +1,15 @@
 // L'utente kiosk "comodino" può gestire il Wi-Fi (NetworkManager)
-// e riavviare/spegnere il tablet dal pannello, senza password.
+// e riavviare/spegnere il tablet dal pannello, senza password. Tra i servizi di sistema può
+// avviare SOLO quello che ricarica il driver Wi-Fi.
 polkit.addRule(function (action, subject) {
     if (subject.user !== "comodino") {
         return polkit.Result.NOT_HANDLED;
     }
     if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+        return polkit.Result.YES;
+    }
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") === "comodino-wifi-reset.service" && action.lookup("verb") === "start") {
         return polkit.Result.YES;
     }
     if (action.id === "org.freedesktop.login1.reboot" ||

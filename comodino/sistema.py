@@ -3,6 +3,7 @@ import os
 import shutil
 import socket
 import subprocess
+import time
 
 # Output dei comandi sempre in inglese: con il sistema in italiano nmcli risponde
 # "sì"/"connesso" invece di "yes"/"connected" e il parsing fallirebbe.
@@ -67,22 +68,32 @@ def wifi_scan():
                            "device", "wifi", "list", "--rescan", "yes"], timeout=40)
     if code != 0:
         return {"ok": False, "errore": err.strip() or "scansione fallita", "reti": []}
-    return {"ok": True, "reti": parse_wifi_list(out)}
+    salvate = ssid_salvati()
+    return {"ok": True, "reti": [dict(n, salvata=n["ssid"] in salvate) for n in parse_wifi_list(out)]}
 
 
-def profili_wifi(ssid):
-    """UUID dei profili NetworkManager salvati per questa rete."""
+def _profili_ssid():
+    """[(uuid, ssid)] dei profili Wi-Fi salvati in NetworkManager."""
     code, out, _ = _run(["nmcli", "-t", "-f", "UUID,TYPE", "connection", "show"], timeout=10)
     if code != 0:
         return []
-    uuids = []
+    coppie = []
     for line in out.splitlines():
         f = split_terse(line)
         if len(f) >= 2 and f[1] == "802-11-wireless":
-            c, s, _ = _run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", f[0]], timeout=10)
-            if c == 0 and s.strip() == ssid:
-                uuids.append(f[0])
-    return uuids
+            c, s, _ = _run(["nmcli", "-e", "no", "-g", "802-11-wireless.ssid", "connection", "show", f[0]], timeout=10)
+            if c == 0:
+                coppie.append((f[0], s.rstrip("\n")))
+    return coppie
+
+
+def profili_wifi(ssid):
+    """UUID dei profili salvati per questa rete."""
+    return [u for u, s in _profili_ssid() if s == ssid]
+
+
+def ssid_salvati():
+    return {s for _, s in _profili_ssid()}
 
 
 def dimentica_rete(ssid):
@@ -90,23 +101,72 @@ def dimentica_rete(ssid):
         _run(["nmcli", "connection", "delete", "uuid", uuid], timeout=15)
 
 
+MANUALE_MAX_S = 120
+
+
+def _file_manuale():
+    from . import config
+    return config.state_dir() / "wifi_manuale"
+
+
+def connessione_manuale_in_corso():
+    """True mentre l'utente si collega dal pannello: la sorveglianza (rete.py) non interferisce."""
+    try:
+        return 0 <= time.time() - _file_manuale().stat().st_mtime < MANUALE_MAX_S
+    except OSError:
+        return False
+
+
 def wifi_connect(ssid, password=""):
-    # Un tentativo fallito lascia salvato un profilo con la password sbagliata:
-    # nmcli lo riuserebbe ignorando quella nuova. Si riparte sempre da zero.
-    dimentica_rete(ssid)
-    args = ["nmcli", "--wait", "45", "device", "wifi", "connect", ssid]
-    if password:
-        args += ["password", password]
-    code, out, err = _run(args, timeout=60)
+    try:
+        _file_manuale().touch()
+    except OSError:
+        pass
+    try:
+        return _collega(ssid, password)
+    finally:
+        try:
+            _file_manuale().unlink()
+        except OSError:
+            pass
+
+
+def _collega(ssid, password):
+    salvati = profili_wifi(ssid)
+    if salvati:
+        # Rete già salvata: il profilo NON si cancella mai. Con una password nuova la si prova,
+        # e se il collegamento non riesce si rimette quella di prima.
+        uuid, vecchia = salvati[0], None
+        if password:
+            c, out, _ = _run(["nmcli", "-s", "-e", "no", "-g", "802-11-wireless-security.psk",
+                              "connection", "show", uuid], timeout=10)
+            vecchia = out.rstrip("\n") if c == 0 else None
+            c, _, err = _run(["nmcli", "connection", "modify", uuid,
+                              "802-11-wireless-security.psk", password], timeout=15)
+            if c != 0:
+                return {"ok": False, "errore": _spiega_wifi(c, err)}
+        code, out, err = _run(["nmcli", "--wait", "45", "connection", "up", "uuid", uuid], timeout=60)
+        if code != 0 and vecchia and vecchia != password:
+            _run(["nmcli", "connection", "modify", uuid, "802-11-wireless-security.psk", vecchia], timeout=15)
+    else:
+        args = ["nmcli", "--wait", "45", "device", "wifi", "connect", ssid]
+        if password:
+            args += ["password", password]
+        code, out, err = _run(args, timeout=60)
+        if code != 0:
+            dimentica_rete(ssid)      # rete nuova: niente profili "rotti" per il prossimo tentativo
     if code == 0:
         return {"ok": True, "messaggio": f"Connesso a {ssid}"}
-    dimentica_rete(ssid)          # niente profili "rotti" per il prossimo tentativo
-    msg = (err or out).strip().replace("Error: ", "")
+    return {"ok": False, "errore": _spiega_wifi(code, err or out)}
+
+
+def _spiega_wifi(code, testo):
+    msg = testo.strip().replace("Error: ", "")
     if "Secrets were required" in msg or "802-11-wireless-security" in msg:
-        msg = "Password errata"
-    elif code == 124:
-        msg = "Tempo scaduto: la rete non risponde"
-    return {"ok": False, "errore": msg or "connessione fallita"}
+        return "Password errata, oppure il router ha rifiutato il collegamento: riprova tra un minuto"
+    if code == 124:
+        return "Tempo scaduto: la rete non risponde"
+    return msg or "connessione fallita"
 
 
 def wifi_status():

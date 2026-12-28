@@ -12,6 +12,7 @@ Rectangle {
     property var esiti: ({})            // ultimo risultato ricevuto, per nome
     property string ssidScelto: ""
     property bool ssidProtetta: false
+    property bool ssidSalvata: false
     property bool conferma: false        // doppio tocco per riavvio/spegnimento
     property bool sceltaPresa: false     // elenco prese di Home Assistant aperto
     property bool sceltaZona: false      // elenco zone delle allerte meteo aperto
@@ -199,7 +200,7 @@ Rectangle {
                         id: pw
                         tema: pag.tema; u: pag.u
                         visible: pag.ssidProtetta
-                        placeholderText: "Password"
+                        placeholderText: pag.ssidSalvata ? "Già salvata: lascia vuoto, o scrivi la password nuova" : "Password"
                         echoMode: TextInput.Password
                         Layout.fillWidth: true
                         onAccepted: connetti.clicked()
@@ -225,6 +226,28 @@ Rectangle {
                            : (pag.esiti.wifi_connetti.ok === true ? "#3fb950"
                               : (pag.esiti.wifi_connetti.ok === false ? "#f85149" : pag.tema.tenue))
                     text: pag.esiti.wifi_connetti ? (pag.esiti.wifi_connetti.messaggio || pag.esiti.wifi_connetti.errore || "") : ""
+                }
+
+                Nota {
+                    tema: pag.tema; u: pag.u
+                    visible: backend.rete.gestita && backend.rete.connesso === false
+                    color: "#f0883e"
+                    text: "Scollegato dalle " + backend.rete.da + ": il Comodino prova da solo a ricollegarsi"
+                          + (backend.rete.azione ? " (" + backend.rete.azione + "…)" : "")
+                }
+                RowLayout {
+                    spacing: 20 * pag.u
+                    BigButton {
+                        tema: pag.tema; u: pag.u
+                        text: (pag.imp.rete_riavvio ? "✓ " : "") + "Riavvio automatico"
+                        primary: pag.imp.rete_riavvio
+                        onClicked: backend.impostaReteRiavvio(!pag.imp.rete_riavvio)
+                    }
+                    Nota {
+                        tema: pag.tema; u: pag.u
+                        Layout.fillWidth: true
+                        text: "Ultima risorsa: se il Wi-Fi non torna in 25 minuti riavvia il tablet. Al massimo ogni 6 ore, mai nell'ora prima di una sveglia."
+                    }
                 }
 
                 RowLayout {
@@ -270,7 +293,7 @@ Rectangle {
                                 Layout.fillWidth: true
                             }
                             Text {
-                                text: (parent.parent.modelData.protetta ? "🔒  " : "") + parent.parent.modelData.segnale + "%"
+                                text: (parent.parent.modelData.salvata ? "salvata   " : "") + (parent.parent.modelData.protetta ? "🔒  " : "") + parent.parent.modelData.segnale + "%"
                                 color: pag.tema.tenue
                                 font.pixelSize: 30 * pag.u
                             }
@@ -280,9 +303,10 @@ Rectangle {
                             onClicked: {
                                 pag.ssidScelto = parent.modelData.ssid
                                 pag.ssidProtetta = parent.modelData.protetta
+                                pag.ssidSalvata = !!parent.modelData.salvata
                                 pag.azzera("wifi_connetti")
                                 pw.text = ""
-                                if (parent.modelData.protetta) pw.forceActiveFocus()
+                                if (parent.modelData.protetta && !parent.modelData.salvata) pw.forceActiveFocus()
                             }
                         }
                     }

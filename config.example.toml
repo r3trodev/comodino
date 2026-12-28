@@ -56,3 +56,6 @@ invia_ha = true          # pubblica sensor.comodino_batteria su Home Assistant
 [web]
 porta = 8080             # configurazione da browser (attivabile dal pannello)
 durata_min = 15
+
+[rete]
+riavvio_auto = false     # ultima risorsa: riavvia se il Wi-Fi non torna in 25 minuti

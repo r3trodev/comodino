@@ -440,11 +440,21 @@ class FakeNM:
         self.n = 0
 
     def __call__(self, args, timeout=20):
-        a = [x for x in args if x not in ("--wait", "45")]
+        a = [x for x in args if x not in ("--wait", "45", "-e", "no", "-s")]
         if a[1:4] == ["-t", "-f", "UUID,TYPE"]:
             return 0, "".join(f"{u}:802-11-wireless\n" for u in self.profili), ""
         if a[1] == "-g":
-            return 0, self.profili[a[-1]][0] + "\n", ""
+            return 0, self.profili[a[-1]]["psk" in a[2]] + "\n", ""
+        if a[1:3] == ["connection", "modify"]:
+            self.profili[a[3]] = (self.profili[a[3]][0], a[-1])
+            return 0, "", ""
+        if a[1:3] == ["connection", "up"]:
+            ssid, pw = self.profili[a[-1]]
+            if ssid not in self.reti:
+                return 4, "", "Error: Connection activation failed: No suitable device found"
+            if pw == self.reti[ssid]:
+                return 0, "", ""
+            return 4, "", "Error: Connection activation failed: Secrets were required, but not provided."
         if a[1:3] == ["connection", "delete"]:
             self.profili.pop(a[-1], None)
             return 0, "", ""
@@ -469,21 +479,33 @@ class TestWifiRiprova(unittest.TestCase):
         nm = FakeNM({"Casa": "giusta123"})
         with mock.patch.object(sistema, "_run", nm):
             r1 = sistema.wifi_connect("Casa", "sbagliata")
-            self.assertEqual(r1, {"ok": False, "errore": "Password errata"})
+            self.assertFalse(r1["ok"])
+            self.assertIn("Password errata", r1["errore"])
             self.assertEqual(nm.profili, {})                 # nessun profilo rotto rimasto
             r2 = sistema.wifi_connect("Casa", "giusta123")
             self.assertTrue(r2["ok"], r2)
             self.assertEqual(len(nm.profili), 1)
 
-    def test_profilo_vecchio_rimosso(self):
+    def test_password_cambiata_aggiorna_il_profilo(self):
         import unittest.mock as mock
         nm = FakeNM({"Casa": "nuova"})
-        nm.profili["vecchio"] = ("Casa", "vecchia")          # es. creato da una versione precedente
+        nm.profili["vecchio"] = ("Casa", "vecchia")
         nm.profili["altro"] = ("Vicino", "x")
         with mock.patch.object(sistema, "_run", nm):
             self.assertTrue(sistema.wifi_connect("Casa", "nuova")["ok"])
-        self.assertIn("altro", nm.profili)                   # le altre reti restano
-        self.assertNotIn("vecchio", nm.profili)
+        self.assertEqual(nm.profili, {"vecchio": ("Casa", "nuova"), "altro": ("Vicino", "x")})
+
+    def test_rete_salvata_mai_cancellata(self):
+        import unittest.mock as mock
+        nm = FakeNM({})                                      # router spento
+        nm.profili["u"] = ("Casa", "giusta")
+        with mock.patch.object(sistema, "_run", nm):
+            self.assertFalse(sistema.wifi_connect("Casa", "")["ok"])
+            self.assertFalse(sistema.wifi_connect("Casa", "sbagliata")["ok"])
+            self.assertEqual(nm.profili, {"u": ("Casa", "giusta")})   # torna la password di prima
+            nm.reti["Casa"] = "giusta"
+            self.assertTrue(sistema.wifi_connect("Casa", "")["ok"])   # senza riscriverla
+        self.assertFalse(sistema.connessione_manuale_in_corso())
 
 
 # ---------------------------------------------------------------- v0.7: errori calendario leggibili
@@ -1213,3 +1235,271 @@ class TestCursoreVuoto(unittest.TestCase):
         w, h = struct.unpack("<II", dati[pos + 16:pos + 24])
         self.assertEqual(len(dati), pos + 36 + w * h * 4)
         self.assertEqual(set(dati[pos + 36:]), {0})      # tutto trasparente
+
+
+# ---------------------------------------------------------------- v0.10.2: sorveglianza del Wi-Fi
+class TestRete(unittest.TestCase):
+    def setUp(self):
+        from comodino import rete
+        self.rete = rete
+        self.t = 0.0
+        self.wifi = "connected"
+        self.vivo = True
+        self.cmd = []
+        self.guarisce = None            # comando dopo il quale la rete torna
+        d = tempfile.mkdtemp()
+        self.unita = os.path.join(d, "x.service")
+        open(self.unita, "w").close()
+        self.riavvii = 0
+        try:
+            os.remove(alarmd.config.state_dir() / "riavvio_rete")
+        except OSError:
+            pass
+
+    def esegui(self, args, timeout=0):
+        if args[-1] == "device":
+            return 0, (f"wlan0:wifi:{self.wifi}\np2p-dev-wlan0:wifi-p2p:disconnected\nlo:loopback:unmanaged\n"
+                       if self.wifi else "lo:loopback:unmanaged\n"), ""
+        if args[-1] == "show":
+            return 0, ("vec:802-11-wireless:100:yes\ncasa:802-11-wireless:900:yes\n"
+                       "no:802-11-wireless:999:no\neth:802-3-ethernet:5:yes\n"), ""
+        c = ("up:" + args[-1] if "up" in args else "radio:" + args[-1] if "radio" in args else args[0])
+        self.cmd.append((round(self.t), c))
+        if c == self.guarisce:
+            self.wifi, self.vivo = "connected", True
+        return (0 if self.wifi == "connected" else 4), "", "Error: x"
+
+    def sorv(self, alarm=None):
+        def riavvia():
+            self.riavvii += 1
+        return self.rete.Sorvegliante(alarm, self.esegui, lambda: self.t, lambda: self.vivo, lambda s: None,
+                                      self.unita, riavvia)
+
+    def gira(self, s, minuti):
+        for _ in range(int(minuti * 2)):
+            s.tick()
+            self.t += 30
+
+    def test_tutto_bene_non_tocca_nulla(self):
+        s = self.sorv()
+        self.gira(s, 60)
+        self.assertEqual(self.cmd, [])
+        self.assertTrue(s.stato["connesso"])
+
+    def test_nm_bloccato_si_ricollega_subito(self):
+        s = self.sorv()
+        self.wifi, self.guarisce = "disconnected", "up:casa"
+        self.gira(s, 3)
+        self.assertEqual(self.cmd, [(30, "up:casa")])         # prima il profilo più recente
+        self.assertTrue(s.stato["connesso"])
+
+    def test_driver_bloccato(self):
+        s = self.sorv()
+        self.wifi, self.guarisce = "disconnected", "systemctl"
+        self.gira(s, 10)
+        nomi = [c for _, c in self.cmd]
+        self.assertIn("radio:off", nomi)
+        self.assertLess(nomi.index("radio:off"), nomi.index("systemctl"))
+        self.assertEqual(nomi[nomi.index("radio:off") + 1], "radio:on")
+        self.assertEqual(self.cmd[nomi.index("systemctl")][0], 300)
+        self.assertTrue(s.stato["connesso"])
+
+    def test_connesso_ma_morto_arriva_fino_al_driver(self):
+        s = self.sorv()
+        self.vivo, self.guarisce = False, "systemctl"         # NM dice "connected", il router non risponde
+        self.gira(s, 1)
+        self.assertEqual(self.cmd, [])                        # non basta un singolo controllo fallito
+        self.gira(s, 12)
+        self.assertIn("systemctl", [c for _, c in self.cmd])
+        self.assertTrue(s.stato["connesso"])
+
+    def test_scheda_sparita(self):
+        s = self.sorv()
+        self.wifi, self.guarisce = None, "systemctl"
+        self.gira(s, 7)
+        self.assertTrue(s.stato["connesso"])
+
+    def test_router_spento_non_martella(self):
+        s = self.sorv()
+        self.wifi = "disconnected"
+        self.gira(s, 60)
+        nomi = [c for _, c in self.cmd]
+        self.assertLessEqual(nomi.count("systemctl"), 6)
+        self.assertLessEqual(nomi.count("radio:off"), 6)
+        self.assertEqual(s.stato["connesso"], False)
+
+    def test_riavvio_solo_se_attivato_e_lontano_dalla_sveglia(self):
+        import unittest.mock as mock
+
+        class A:
+            vicina = True
+
+            def sveglia_vicina(self, m):
+                return self.vicina
+        a = A()
+        self.wifi = "disconnected"
+        self.gira(self.sorv(a), 60)
+        self.assertEqual(self.riavvii, 0)                     # spento di fabbrica
+        cfg = {"rete": {"riavvio_auto": True}}
+        with mock.patch.object(self.rete.config, "load", lambda: cfg):
+            self.gira(self.sorv(a), 60)
+            self.assertEqual(self.riavvii, 0)                 # sveglia vicina
+            a.vicina = False
+            s = self.sorv(a)
+            self.gira(s, 24)
+            self.assertEqual(self.riavvii, 0)
+            self.gira(s, 4)
+            self.assertEqual(self.riavvii, 1)
+            self.gira(self.sorv(a), 60)                       # dopo il riavvio: non a ripetizione
+            self.assertEqual(self.riavvii, 1)
+
+    def test_nessuna_rete_salvata_o_cavo(self):
+        s = self.rete.Sorvegliante(None, lambda a, timeout=0: (0, "", ""), vivo=lambda: True)
+        s.tick()
+        self.assertFalse(s.stato["gestita"])
+        w, altra = self.rete.leggi_dispositivo("eth0:ethernet:connected\nwlan0:wifi:connecting (getting IP configuration)\n")
+        self.assertTrue(altra)
+        self.assertEqual(w["stato"], "connecting")
+
+    def test_gateway(self):
+        r = "Iface\tDestination\tGateway\tFlags\nwlan0\t00000000\t0101A8C0\t0003\nwlan0\t0001A8C0\t00000000\t0001\n"
+        self.assertEqual(self.rete.gateway(r), "192.168.1.1")
+        self.assertIsNone(self.rete.gateway("Iface\n"))
+        self.assertTrue(self.rete.router_vivo("127.0.0.1", porte=(1,)))    # porta chiusa = vivo
+
+
+# ---------------------------------------------------------------- v0.10.2: la sveglia non si perde
+class TestSvegliaAffidabile(unittest.TestCase):
+    HA = {"url": "http://x", "token": "t", "sveglia_ora": "input_datetime.s", "sveglia_attiva": "input_boolean.s"}
+
+    def setUp(self):
+        self.path = alarmd.config.state_dir() / "sveglia.json"
+        if self.path.exists():
+            self.path.unlink()
+        self.t = datetime.now().replace(second=0, microsecond=0)
+
+    tearDown = setUp
+
+    def make(self, ha=None):
+        a = alarmd.Alarm(dict(alarmd.config.DEFAULT["sveglia"]), ha)
+        a.notify = lambda *x: None
+
+        class R:
+            active = False
+            audio_ok = True
+
+            def start(s):
+                s.active = True
+
+            def stop(s):
+                s.active = False
+        a.ringer = R()
+        return a
+
+    def sv(self, t, **k):
+        return dict({"nome": "Lavoro", "ora": t.hour, "minuto": t.minute, "giorni": list(range(7))}, **k)
+
+    def test_telefono_sopravvive_al_riavvio(self):
+        a = self.make(self.HA)
+        a.imposta_telefono(alarmd.parse_ha_sveglia("2099-01-01 07:30:00", "on"))
+        self.assertEqual(self.make(self.HA).status()["prossima"], "2099-01-01T07:30")
+        self.assertIsNone(self.make({}).telefono)              # funzione tolta: non resta appesa
+
+    def test_letture_incerte_non_spengono(self):
+        a = self.make(self.HA)
+        stati = {}
+        a.ha.stati = lambda ids: [{"id": i, "stato": stati[i]} for i in ids]
+        a.ha.imposta_stato = lambda *x: None
+        tel = alarmd.Telefono(a)
+        o, b = self.HA["sveglia_ora"], self.HA["sveglia_attiva"]
+        stati.update({o: "07:30:00", b: "on"})
+        tel.tick()
+        for x, y in (("07:30:00", "?"), ("unavailable", "unavailable"), ("?", "on"), ("07:30:00", "unknown")):
+            stati.update({o: x, b: y})
+            tel.tick()
+            self.assertTrue(a.telefono and a.telefono["attiva"], (x, y))
+        stati.update({o: "07:30:00", b: "off"})
+        tel.tick()
+        self.assertFalse(a.telefono["attiva"])
+
+    def test_riavvio_a_cavallo(self):
+        a = self.make()
+        a.state["gestite_fino"] = (self.t - timedelta(hours=8)).isoformat()
+        a.state["sveglie"] = [alarmd._valida_sveglia(self.sv(self.t, id="1"))]
+        a.save()
+        now = self.t + timedelta(minutes=4)
+        b = self.make()
+        b.tick(b.da_dove(now), now)
+        self.assertTrue(b.ringer.active)
+        b.stop()
+        c = self.make()                                        # già gestita: non risuona
+        now = datetime.now() + timedelta(seconds=2)
+        c.tick(c.da_dove(now), now)
+        self.assertFalse(c.ringer.active)
+
+    def test_appena_creata_non_suona_dopo_riavvio(self):
+        a = self.make()
+        a.salva_sveglia(self.sv(datetime.now() - timedelta(minutes=3)))
+        b = self.make()
+        now = datetime.now() + timedelta(seconds=2)
+        b.tick(b.da_dove(now), now)
+        self.assertFalse(b.ringer.active)
+
+    def test_riprende_se_stava_suonando(self):
+        a = self.make()
+        a.ring(self.sv(self.t))
+        b = self.make()
+        b.riprendi(datetime.now() + timedelta(minutes=2))
+        self.assertTrue(b.ringer.active)
+        self.assertEqual(b.suonando["nome"], "Lavoro")
+        b.stop()
+        c = self.make()
+        c.riprendi(datetime.now())
+        self.assertFalse(c.ringer.active)
+        a.ring()                                               # "Prova" non riprende
+        d = self.make()
+        d.riprendi(datetime.now())
+        self.assertFalse(d.ringer.active)
+
+    def test_due_nello_stesso_minuto(self):
+        a = self.make()
+        for n in "AB":
+            a.salva_sveglia(self.sv(self.t, nome=n, giorni=[], data=self.t.date().isoformat()))
+        a.tick(self.t - timedelta(seconds=1), self.t)
+        self.assertEqual(a.suonando["nome"], "A + B")
+        self.assertEqual([s["attiva"] for s in a.state["sveglie"]], [False, False])
+
+    def test_salvare_non_annulla_il_rimanda(self):
+        a = self.make()
+        a.pisolino(9)
+        a.salva_sveglia(self.sv(self.t))
+        self.assertIsNotNone(a.state["snooze_fino"])
+        a.stop()
+        self.assertIsNone(a.state["snooze_fino"])
+
+    def test_salto_orologio_in_avanti(self):
+        a = self.make()
+        a.state["sveglie"] = [alarmd._valida_sveglia(self.sv(self.t, id="1"))]
+        a.tick(self.t - timedelta(days=30), self.t + timedelta(minutes=5))   # NTP dopo l'avvio
+        self.assertTrue(a.ringer.active)
+
+    def test_audio_rotto_passa_alla_riserva(self):
+        import time as _t
+        errori = []
+        r = alarmd.Ringer("/non/esiste.wav", dict(alarmd.config.DEFAULT["sveglia"]), riserva="/buono.wav",
+                          on_errore=lambda: errori.append(1))
+        r.volume.wpctl = None
+        prove = []
+        r._players = lambda: [["p1"], ["p2"]]
+        r._suona_una_volta = lambda p, s: (prove.append((p[0], s)), _t.sleep(0.02), (p[0], s) == ("p2", "/buono.wav"))[2]
+        r.start(); _t.sleep(0.3); r.stop()
+        self.assertEqual(prove[:4], [("p1", "/non/esiste.wav"), ("p2", "/non/esiste.wav"),
+                                     ("p1", "/buono.wav"), ("p2", "/buono.wav")])
+        self.assertEqual(set(prove[4:]), {("p2", "/buono.wav")})   # poi usa sempre ciò che funziona
+        self.assertEqual(errori, [])
+        r._suona_una_volta = lambda p, s: False
+        prove.clear()
+        r.start(); _t.sleep(0.3)
+        self.assertFalse(r.audio_ok)
+        self.assertEqual(errori, [1])
+        r.stop()

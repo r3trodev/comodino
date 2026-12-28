@@ -175,6 +175,7 @@ class Backend(QObject):
             "tema": c["schermo"]["tema"],
             "alba_min": c["schermo"]["alba_min"],
             "zona_allerte": c["allerte"]["zona"],
+            "rete_riavvio": bool(c["rete"]["riavvio_auto"]),
             "telefono": bool(c["homeassistant"]["sveglia_ora"]),
             "layout": c["schermo"]["layout"],
             "notte_stile": c["schermo"]["notte_stile"],
@@ -198,6 +199,11 @@ class Backend(QObject):
     @Property("QVariantMap", notify=svegliaChanged)
     def batteria(self):
         return self._sveglia.get("batteria") or {"presente": False}
+
+    @Property("QVariantMap", notify=svegliaChanged)
+    def rete(self):
+        """Sorveglianza del Wi-Fi (la fa il demone della sveglia): gestita, connesso, da, azione."""
+        return self._sveglia.get("rete") or {"gestita": False}
 
     @Property("QVariantMap", notify=configChanged)
     def luminosita(self):
@@ -722,6 +728,10 @@ class Backend(QObject):
     @Slot(str, str)
     def wifiConnetti(self, ssid, password):
         self._async("wifi_connetti", sistema.wifi_connect, ssid, password)
+
+    @Slot(bool)
+    def impostaReteRiavvio(self, on):
+        self._salva({"rete": {"riavvio_auto": bool(on)}})
 
     @Slot()
     def wifiStato(self):

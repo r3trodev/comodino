@@ -191,6 +191,13 @@ Item {
                     }
                 }
                 Item { Layout.fillWidth: true }
+                BigButton {     // pisolino o "Rimanda" in corso: si annulla solo da qui
+                    visible: !!dlg.s.snooze_fino
+                    tema: dlg.tema; u: dlg.u
+                    implicitHeight: 80 * dlg.u
+                    text: "✕  Annulla quello delle " + String(dlg.s.snooze_fino || "").slice(11, 16)
+                    onClicked: backend.stop()
+                }
             }
             // alba simulata + chiudi
             RowLayout {

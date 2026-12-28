@@ -44,6 +44,15 @@ Rectangle {
             font.pixelSize: 54 * ov.u
         }
 
+        Text {
+            Layout.alignment: Qt.AlignHCenter
+            visible: backend.sveglia.audio_ok === false
+            text: "🔇  Audio non disponibile: la sveglia è muta"
+            color: "#ff7b72"
+            font.pixelSize: 44 * ov.u
+            font.weight: Font.DemiBold
+        }
+
         BigButton {
             Layout.alignment: Qt.AlignHCenter
             Layout.preferredWidth: 950 * ov.u

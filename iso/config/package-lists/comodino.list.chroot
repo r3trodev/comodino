@@ -62,4 +62,5 @@ openssh-server
 # compositor con spegnimento del display (di notte) + comando per farlo; cage resta come riserva
 labwc
 wlopm
+unattended-upgrades
 nano
